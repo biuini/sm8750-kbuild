@@ -681,30 +681,6 @@ jobs:
           rm -f Image
           mv oImage Image
           
-      - name: 构建 BBRv3 外置模块（bbr3.ko）
-        run: |
-          cd kernel_workspace
-          export PATH="$(pwd)/clang18/bin:$PATH"
-          SRC="$(realpath common)"
-          OUT="$(realpath common/out)"
-          echo "clang: $(command -v clang)"; clang --version | head -1
-          git clone --depth=1 https://github.com/hrimfaxi/tcp_bbr_modules.git bbr3mod || true
-          cd bbr3mod
-          export KBUILD_OUTPUT="$OUT"
-          python3 gen_kconfig.py "$SRC" kernel_config.h clang kapi_checklist -j"$(nproc)" -a arm64 -x aarch64-linux-gnu- > /tmp/bbr3_probe.log 2>&1 || true
-          grep -c '^#define' kernel_config.h || true
-          unset KBUILD_OUTPUT
-          make -C "$SRC" O="$OUT" M="$PWD" ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- modules > /tmp/bbr3_build.log 2>&1 || true
-          if [ -f tcp_bbr3.ko ]; then
-            cp tcp_bbr3.ko ../tcp_bbr3.ko
-            echo "BBR3_KO_OK"; ls -l ../tcp_bbr3.ko
-          else
-            echo "BBR3_KO_MISSING"
-          fi
-          cp /tmp/bbr3_probe.log ../BBR3_PROBE.log 2>/dev/null || true
-          cp /tmp/bbr3_build.log ../BBR3_BUILD.log 2>/dev/null || true
-          [ -f kernel_config.h ] && cp kernel_config.h ../BBR3_KCONFIG.h || true
-
       - name: 克隆 AnyKernel3 并打包
         id: create_zip
         run: |
@@ -715,8 +691,6 @@ jobs:
           cp ../common/out/arch/arm64/boot/Image ./Image
           mkdir -p ./modules
           if [ -f ../tcp_bbr3.ko ]; then cp ../tcp_bbr3.ko ./modules/; fi
-          cp ../BBR3_BUILD.log ./BBR3_BUILD.log 2>/dev/null || true
-          cp ../BBR3_KCONFIG.h ./BBR3_KCONFIG.h 2>/dev/null || true
           if [[ ! -f ./Image ]]; then
             echo "未找到内核镜像文件，构建可能出错"
             exit 1
