@@ -1,0 +1,568 @@
+name: Build_PJZ110_sm8750
+
+# 适配 OnePlus 13 / PJZ110 / sm8750（源码取自 OnePlusOSS）
+# 写法参考 qdykernel/Build_Oneplus_Realme_Action：
+# 1) 默认拉 OnePlusOSS/android_kernel_common_oneplus_sm8750 的 oneplus_13 分支
+# 2) 所有补丁去掉 || true，失败即停，并在 out/.config 里校验是否真的生效
+# 3) 不再默认使用 AOSP Testkey：默认不签名，可选用自己的 AVB key
+# 4) 默认不伪装官方核；mask_as_stock 打开才改后缀和构建时间
+# 5) 产物是 AnyKernel3 包，KSU 管理器可直接刷
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "OnePlus 13 源码分支（决定默认源码与默认后缀）"
+        required: true
+        type: choice
+        options:
+          - "sm8750_b_16.0.0_oneplus_13_6.6.118"
+          - "sm8750_b_16.0.0_oneplus_13"
+          - "sm8750_v_15.0.0_oneplus_13"
+        default: "sm8750_b_16.0.0_oneplus_13_6.6.118"
+
+      kernel_source_org:
+        description: "源码组织（cctv18 = 移植版仓库；OnePlusOSS = 官方开源仓库）"
+        required: false
+        type: string
+        default: "cctv18"
+
+      kernel_source_url:
+        description: "内核 common 源码 tar.gz/zip（留空按 org+branch 拼 URL；可填设备同版本源码包）"
+        required: false
+        type: string
+        default: ""
+
+      kernel_source_repo:
+        description: "或 git 源码 owner/repo@branch（优先于 URL）"
+        required: false
+        type: string
+        default: ""
+
+      kernel_suffix:
+        description: "内核版本串后缀（留空=保留源码自带；例如 -android15-8-gxxxx-4k）"
+        required: false
+        type: string
+        default: ""
+
+      mask_as_stock:
+        description: "伪装成官方核（改后缀+伪造构建时间），默认关闭"
+        required: false
+        type: boolean
+        default: false
+
+      enable_susfs:
+        description: "启用 SUSFS（补丁失败直接失败，不再静默跳过）"
+        required: true
+        type: boolean
+        default: true
+
+      enable_adios:
+        description: "启用 ADIOS IO 调度器"
+        required: true
+        type: boolean
+        default: true
+
+      enable_bbg:
+        description: "启用 BBG 基带守护"
+        required: false
+        type: boolean
+        default: false
+
+      make_ak3:
+        description: "打包 AnyKernel3 刷机包"
+        required: false
+        type: boolean
+        default: true
+
+      sign_boot:
+        description: "用自有 AVB key 重签 boot.img（需 secrets: AVB_KEY_B64）"
+        required: false
+        type: boolean
+        default: false
+
+      stock_boot_url:
+        description: "可选：官方 boot.img 地址（签名时对齐分区参数用）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}-${{ github.event.inputs.kernel_version }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ github.event.inputs.kernel_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      KERNEL_VERSION: ${{ github.event.inputs.kernel_version }}
+      KERNEL_SOURCE_ORG: ${{ github.event.inputs.kernel_source_org }}
+      KERNEL_SOURCE_URL: ${{ github.event.inputs.kernel_source_url }}
+      KERNEL_SOURCE_REPO: ${{ github.event.inputs.kernel_source_repo }}
+      KERNEL_SUFFIX: ${{ github.event.inputs.kernel_suffix }}
+      MASK_AS_STOCK: ${{ github.event.inputs.mask_as_stock }}
+      ENABLE_SUSFS: ${{ github.event.inputs.enable_susfs }}
+      ENABLE_ADIOS: ${{ github.event.inputs.enable_adios }}
+      ENABLE_BBG: ${{ github.event.inputs.enable_bbg }}
+      MAKE_AK3: ${{ github.event.inputs.make_ak3 }}
+      SIGN_BOOT: ${{ github.event.inputs.sign_boot }}
+      STOCK_BOOT_URL: ${{ github.event.inputs.stock_boot_url }}
+      TC_DIR: ${{ github.workspace }}/toolchain
+      WS: ${{ github.workspace }}/kernel_workspace
+      DIST: ${{ github.workspace }}/dist
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils python3 python-is-python3 libssl-dev libelf-dev \
+            dos2unix p7zip-full zstd curl aria2 unzip zip bc bison flex cpio
+
+      - name: 准备 clang 工具链
+        run: |
+          set -euo pipefail
+          mkdir -p "$TC_DIR"
+          cd "$TC_DIR"
+          aria2c -s16 -x16 -k1M \
+            https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip \
+            -o clang.zip
+          unzip -q clang.zip -d clang18
+          aria2c -s16 -x16 -k1M \
+            https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip \
+            -o build-tools.zip
+          unzip -q build-tools.zip -d build-tools
+          rm -f clang.zip build-tools.zip
+          "$TC_DIR/clang18/bin/clang" --version | head -n2
+
+      - name: 准备内核源码
+        run: |
+          set -euo pipefail
+          mkdir -p "$WS"
+          cd "$WS"
+
+          if [ -n "${KERNEL_SOURCE_REPO}" ]; then
+            repo="${KERNEL_SOURCE_REPO%@*}"
+            if [ "$repo" = "$KERNEL_SOURCE_REPO" ]; then branch="main"; else branch="${KERNEL_SOURCE_REPO##*@}"; fi
+            echo "从 git 拉源码: $repo ($branch)"
+            git clone --depth 1 -b "$branch" "https://github.com/${repo}.git" src
+            if [ -f src/common/Makefile ]; then
+              cp -a src/common common
+            else
+              cp -a src common
+            fi
+          else
+            url="${KERNEL_SOURCE_URL}"
+            if [ -z "$url" ]; then
+              url="https://codeload.github.com/${KERNEL_SOURCE_ORG}/android_kernel_common_oneplus_sm8750/zip/refs/heads/oneplus/${KERNEL_VERSION}"
+            fi
+            echo "下载源码包: $url"
+            curl -fL --retry 3 "$url" -o src.pkg
+            mkdir -p src
+            if printf '%s' "$url" | grep -qiE '\.zip$'; then
+              unzip -q src.pkg -d src
+            else
+              tar -xzf src.pkg -C src
+            fi
+            top="$(find src -maxdepth 1 -mindepth 1 | head -n1 || true)"
+            if [ -z "$top" ]; then echo "源码包为空"; exit 1; fi
+            if [ -f "$top/Makefile" ] && [ -d "$top/arch" ]; then
+              mv "$top" common
+            elif [ -d "$top/common" ]; then
+              mv "$top/common" common
+            elif [ -f "$top/Makefile" ]; then
+              mv "$top" common
+            else
+              echo "无法识别源码结构:"; ls -la "$top"; exit 1
+            fi
+          fi
+
+          test -f common/Makefile || { echo "common/Makefile 不存在"; exit 1; }
+          echo "源码版本: $(grep -m1 '^VERSION' common/Makefile) $(grep -m1 '^PATCHLEVEL' common/Makefile) $(grep -m1 '^SUBLEVEL' common/Makefile)"
+          echo "源码目录大小: $(du -sh common | cut -f1)"
+
+      - name: 集成 KernelSU（BakaSU）
+        run: |
+          set -euo pipefail
+          cd "$WS"
+          curl -fLSs https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh -o /tmp/bakasu_setup.sh
+          echo "setup.sh sha256: $(sha256sum /tmp/bakasu_setup.sh | cut -d' ' -f1)"
+          bash /tmp/bakasu_setup.sh main
+          test -d KernelSU || { echo "BakaSU 未生成 KernelSU 目录"; exit 1; }
+          commits="$(git -C KernelSU rev-list --count origin/main 2>/dev/null || echo 0)"
+          echo "KSUVER=$((commits + 30700))" >> "$GITHUB_ENV"
+          echo "KSU 提交数=$commits 版本号=$((commits + 30700))"
+
+      - name: 集成 SUSFS（补丁失败即停）
+        if: ${{ env.ENABLE_SUSFS == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$WS"
+          git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android15-6.6
+          cp susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch common/
+          cp -a susfs4ksu/kernel_patches/fs/. common/fs/
+          cp -a susfs4ksu/kernel_patches/include/linux/. common/include/linux/
+          cd common
+          if ! patch -p1 --dry-run < 50_add_susfs_in_gki-android15-6.6.patch > /tmp/susfs_dry.log 2>&1; then
+            echo "::error::SUSFS 主补丁无法应用，源码与补丁不匹配"
+            cat /tmp/susfs_dry.log
+            exit 1
+          fi
+          patch -p1 < 50_add_susfs_in_gki-android15-6.6.patch
+          curl -fL https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8750/main/other_patch/69_hide_stuff.patch -o 69_hide_stuff.patch
+          if ! patch -p1 --dry-run -N -F 3 < 69_hide_stuff.patch > /tmp/hide_dry.log 2>&1; then
+            echo "::error::69_hide_stuff 补丁无法应用"
+            cat /tmp/hide_dry.log
+            exit 1
+          fi
+          patch -p1 -N -F 3 < 69_hide_stuff.patch
+          grep -q 'KSU_SUSFS' fs/proc/base.c || echo "注意: fs/proc/base.c 未见 SUSFS 关键字，稍后以 out/.config 校验为准"
+
+      - name: 应用 ADIOS 调度器补丁（失败即停）
+        if: ${{ env.ENABLE_ADIOS == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$WS/common"
+          P="$GITHUB_WORKSPACE/patch/adios_ioscheduler.patch"
+          test -f "$P" || { echo "::error::仓库缺少 patch/adios_ioscheduler.patch"; exit 1; }
+          if ! patch -p1 --dry-run < "$P" > /tmp/adios_dry.log 2>&1; then
+            echo "::error::ADIOS 补丁无法应用"
+            cat /tmp/adios_dry.log
+            exit 1
+          fi
+          patch -p1 < "$P"
+
+      - name: 配置 BBG 基带守护
+        if: ${{ env.ENABLE_BBG == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$WS"
+          curl -fL https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh -o /tmp/bbg_setup.sh
+          echo "BBG setup.sh sha256: $(sha256sum /tmp/bbg_setup.sh | cut -d' ' -f1)"
+          bash /tmp/bbg_setup.sh
+          cfg=common/arch/arm64/configs/gki_defconfig
+          grep -q '^CONFIG_BBG=y$' "$cfg" || echo 'CONFIG_BBG=y' >> "$cfg"
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/lockdown/lockdown,baseband_guard/ } }' common/security/Kconfig
+          grep -q baseband_guard common/security/Kconfig || echo "::warning::security/Kconfig 里没找到 baseband_guard，请人工确认 BBG 是否生效"
+
+      - name: 写入内核配置
+        run: |
+          set -euo pipefail
+          cd "$WS/common"
+          DEF=arch/arm64/configs/gki_defconfig
+          test -f "$DEF" || { echo "::error::$DEF 不存在"; exit 1; }
+
+          add() {
+            local line="$1"
+            local key="${line%%=*}"
+            grep -q "^${key}=" "$DEF" || echo "$line" >> "$DEF"
+          }
+
+          add 'CONFIG_KSU=y'
+          add 'CONFIG_KPM=y'
+          add 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%-PJZ110@local"'
+
+          rm -f android/abi_gki_protected_exports_*
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            for c in \
+              CONFIG_KSU_SUSFS=y \
+              CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y \
+              CONFIG_KSU_SUSFS_SUS_PATH=y \
+              CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+              CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y \
+              CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y \
+              CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+              CONFIG_KSU_SUSFS_TRY_UMOUNT=y \
+              CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y \
+              CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+              CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+              CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+              CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+              CONFIG_KSU_SUSFS_OPEN_REDIRECT=y \
+              CONFIG_KSU_SUSFS_SUS_MAP=y
+            do add "$c"; done
+          fi
+
+          if [ "$ENABLE_ADIOS" = "true" ]; then
+            add 'CONFIG_MQ_IOSCHED_ADIOS=y'
+            add 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y'
+          fi
+
+          add 'CONFIG_TMPFS_XATTR=y'
+          add 'CONFIG_TMPFS_POSIX_ACL=y'
+          add 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y'
+
+          if [ -f build.config.gki ]; then sed -i 's/check_defconfig//' build.config.gki; fi
+          echo "gki_defconfig 末尾:"; tail -n 25 "$DEF"
+
+      - name: 处理内核名后缀
+        run: |
+          set -euo pipefail
+          cd "$WS/common"
+
+          suffix="$KERNEL_SUFFIX"
+          ts=""
+
+          if [ "$MASK_AS_STOCK" = "true" ]; then
+            case "$KERNEL_VERSION" in
+              sm8750_b_16.0.0_oneplus_13_6.6.118|sm8750_b_16.0.0_oneplus_13|sm8750_v_15.0.0_oneplus_13)
+                suffix="${suffix:--android15-8-g9bc34d5b0c79-abogki537459655-4k}"; ts="Wed Jul 22 09:32:35 UTC 2026" ;;
+            esac
+          fi
+
+          if [ -n "$suffix" ]; then
+            esc="$(printf '%s' "$suffix" | sed 's/[\/&]/\\&/g')"
+            sed -i "s/-4k/${esc}/g" arch/arm64/configs/gki_defconfig
+            sed -i 's/${scm_version}//' scripts/setlocalversion
+            echo "内核后缀写入: $suffix"
+          else
+            echo "保持源码自带内核名"
+          fi
+
+          if [ -n "$ts" ]; then
+            echo "KBUILD_BUILD_TIMESTAMP=$ts" >> "$GITHUB_ENV"
+            echo "构建时间伪装为: $ts"
+          fi
+
+      - name: 生成配置并校验
+        run: |
+          set -euo pipefail
+          cd "$WS/common"
+          export PATH="$TC_DIR/clang18/bin:$TC_DIR/build-tools/bin:$PATH"
+
+          make -j"$(nproc)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out \
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
+
+          test -f out/.config || { echo "::error::out/.config 未生成"; exit 1; }
+
+          fail=0
+          check() {
+            if grep -qx "$1" out/.config; then
+              echo "OK   $1"
+            else
+              echo "::error::缺少 $1（补丁没进 Kconfig 或被覆盖）"
+              fail=1
+            fi
+          }
+
+          check 'CONFIG_KSU=y'
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            check 'CONFIG_KSU_SUSFS=y'
+            check 'CONFIG_KSU_SUSFS_SUS_PATH=y'
+            check 'CONFIG_KSU_SUSFS_SUS_MOUNT=y'
+          fi
+          if [ "$ENABLE_ADIOS" = "true" ]; then
+            check 'CONFIG_MQ_IOSCHED_ADIOS=y'
+          fi
+          [ "$fail" -eq 0 ] || { echo "::error::配置校验失败"; exit 1; }
+
+      - name: 编译内核
+        run: |
+          set -euo pipefail
+          cd "$WS/common"
+          export PATH="$TC_DIR/clang18/bin:$TC_DIR/build-tools/bin:$PATH"
+          if command -v ccache >/dev/null 2>&1; then CC_CMD="ccache clang"; else CC_CMD="clang"; fi
+          echo "编译器: $CC_CMD"
+          make -j"$(nproc)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="$CC_CMD" LD="ld.lld" HOSTLD=ld.lld O=out \
+            KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
+
+          test -f out/arch/arm64/boot/Image || { echo "::error::没编出 Image"; exit 1; }
+          mkdir -p "$DIST"
+          cp out/arch/arm64/boot/Image "$DIST/Image"
+          ls -l "$DIST/Image"
+          grep -a -o 'Linux version [0-9][^)]*)' "$DIST/Image" | head -n1 || true
+
+      - name: 打包 AnyKernel3
+        if: ${{ env.MAKE_AK3 == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fL https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.tar.gz -o ak3.tar.gz
+          rm -rf ak3 && mkdir -p ak3
+          tar -xzf ak3.tar.gz -C ak3 --strip-components=1
+          rm -f ak3/anykernel.sh
+          cp "$DIST/Image" ak3/Image
+
+          cat > ak3/anykernel.sh <<'AK3'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=PJZ110 sm8750 (KSU + SUSFS)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          do.check_boot_version=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          block=boot
+          is_slot_device=auto
+          ramdisk_compression=auto
+          patch_vbmeta_flag=auto
+          no_magisk_check=0
+
+          . tools/ak3-core.sh
+
+          ui_print " "
+          ui_print "  PJZ110 / sm8750 / OnePlus 13"
+          ui_print "  仅替换内核，ramdisk 与 DT 保持原样"
+          ui_print " "
+
+          DEV=$(getprop ro.product.device 2>/dev/null)
+          [ -z "$DEV" ] && DEV=$(getprop ro.build.product 2>/dev/null)
+          PLAT=$(getprop ro.board.platform 2>/dev/null)
+          KREL=$(uname -r 2>/dev/null)
+          ui_print "  机型: ${DEV:-未知}  平台: ${PLAT:-未知}  内核: ${KREL:-未知}"
+
+          case "$DEV" in
+            PJZ110*|CPH26*|CPH27*|sun*) : ;;
+            TB3*|TB32*)
+              abort "  检测到联想平板代号（$DEV），这不是 OnePlus 13 的包"
+              ;;
+            *)
+              ui_print "  !! 机型 $DEV 不在白名单（PJZ110 / CPH26xx），请自行确认"
+              ;;
+          esac
+
+          case "$PLAT" in
+            sm8750*) : ;;
+            "") ui_print "  !! 读不到平台，跳过平台校验" ;;
+            *) ui_print "  !! 平台 $PLAT，本包按 sm8750 打包" ;;
+          esac
+
+          case "$KREL" in
+            6.6.*) : ;;
+            "") ui_print "  !! 读不到内核版本，跳过版本校验" ;;
+            *) ui_print "  !! 当前内核 $KREL 不是 6.6.x，刷入可能无法启动" ;;
+          esac
+
+          split_boot
+          if [ -f "$SPLITIMG/ramdisk.cpio" ]; then
+            unpack_ramdisk
+            write_boot
+          else
+            flash_boot
+          fi
+          AK3
+
+          ZIP="PJZ110_${KERNEL_VERSION}_KSU${KSUVER:-0}.zip"
+          ( cd ak3 && zip -r9 "$DIST/$ZIP" . -x '.git*' 'README.md' )
+          ls -l "$DIST/$ZIP"
+
+      - name: 用自有 AVB key 重签 boot.img
+        if: ${{ env.SIGN_BOOT == 'true' }}
+        env:
+          AVB_KEY_B64: ${{ secrets.AVB_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AVB_KEY_B64:-}" ]; then
+            echo "::error::启用了 sign_boot，但 secrets 里没有 AVB_KEY_B64"
+            exit 1
+          fi
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p keys work dist
+          echo "$AVB_KEY_B64" | base64 -d > keys/avb.pem
+          openssl rsa -in keys/avb.pem -check -noout
+
+          git clone --depth 1 https://android.googlesource.com/platform/external/avb avb_src
+          AVB="python3 avb_src/avbtool.py"
+
+          boot_url="${STOCK_BOOT_URL}"
+          if [ -z "$boot_url" ]; then
+            echo "::error::sign_boot 需要你提供官方 boot.img 地址（stock_boot_url），脚本不内置猜测"
+            exit 1
+          fi
+          echo "官方 boot: $boot_url"
+          curl -fL "$boot_url" -o work/stock_boot.img
+
+          MB="$GITHUB_WORKSPACE/ak3/tools/magiskboot"
+          if [ ! -x "$MB" ]; then
+            curl -fL https://github.com/osm0sis/AnyKernel3/archive/refs/heads/master.tar.gz -o /tmp/ak3.tgz
+            mkdir -p /tmp/ak3 && tar -xzf /tmp/ak3.tgz -C /tmp/ak3 --strip-components=1
+            MB=/tmp/ak3/tools/magiskboot
+          fi
+          chmod +x "$MB"
+          ( cd work && "$MB" unpack stock_boot.img && cp "$DIST/Image" kernel && "$MB" repack stock_boot.img new-boot.img )
+
+          $AVB info_image --image work/stock_boot.img > work/stock_info.txt || true
+          read -r ALG SIZE SALT RID < <(python3 - <<'PY'
+          import re, sys
+          t = open('work/stock_info.txt').read()
+          alg = re.search(r'Algorithm:\s*(\S+)', t)
+          size = re.search(r'Image size:\s*(\d+)', t)
+          salt = re.search(r'Salt:\s*([0-9a-fA-F]+)', t)
+          rid = re.search(r'Rollback Index:\s*(\d+)', t)
+          print(alg.group(1) if alg else 'SHA256_RSA4096',
+                size.group(1) if size else '0',
+                salt.group(1) if salt else '',
+                rid.group(1) if rid else '0')
+          PY
+          )
+          echo "原镜像参数: alg=$ALG size=$SIZE salt=$SALT rid=$RID"
+
+          if [ "$SIZE" = "0" ] || [ -z "$SALT" ]; then
+            echo "::error::没能从官方 boot.img 解析出 AVB 参数，请检查 stock_boot_url"
+            exit 1
+          fi
+
+          cp work/new-boot.img "$DIST/boot_signed.img"
+          $AVB erase_footer --image "$DIST/boot_signed.img" || true
+          $AVB add_hash_footer --image "$DIST/boot_signed.img" \
+            --partition_name boot --partition_size "$SIZE" \
+            --key keys/avb.pem --algorithm "$ALG" \
+            --salt "$SALT" --rollback_index "$RID"
+
+          $AVB verify_image --image "$DIST/boot_signed.img" --key keys/avb.pem
+          sha256sum "$DIST/boot_signed.img"
+
+      - name: 生成构建信息
+        run: |
+          set -euo pipefail
+          {
+            echo "device=PJZ110 / OnePlus 13"
+            echo "kernel_version=$KERNEL_VERSION"
+            echo "ksu_version=${KSUVER:-unknown}"
+            echo "source_url=${KERNEL_SOURCE_URL:-default}"
+            echo "source_repo=${KERNEL_SOURCE_REPO:-none}"
+            echo "suffix=${KERNEL_SUFFIX:-source-default}"
+            echo "mask_as_stock=${MASK_AS_STOCK}"
+            echo "susfs=${ENABLE_SUSFS}"
+            echo "adios=${ENABLE_ADIOS}"
+            echo "bbg=${ENABLE_BBG}"
+            echo "commit=${GITHUB_SHA}"
+            echo "run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "== 产物 =="
+            ls -l "$DIST"
+            echo
+            echo "== 内核串 =="
+            grep -a -o 'Linux version [0-9][^)]*)' "$DIST/Image" | head -n1 || true
+          } | tee "$DIST/BUILD_INFO.txt"
+          cat "$DIST/BUILD_INFO.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: PJZ110_${{ github.event.inputs.kernel_version }}_${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
