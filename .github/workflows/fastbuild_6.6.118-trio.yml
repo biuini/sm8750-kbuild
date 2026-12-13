@@ -685,6 +685,7 @@ jobs:
         run: |
           cd kernel_workspace
           # 把 out 里的生成头文件/配置回填到源码树，让外部模块的探针与 kbuild 都能用
+          cp -a common/out/include/config common/include/ 2>/dev/null || true
           cp -a common/out/include/generated common/include/ 2>/dev/null || true
           cp -a common/out/arch/arm64/include/generated common/arch/arm64/include/ 2>/dev/null || true
           cp -a common/out/.config common/.config 2>/dev/null || true
