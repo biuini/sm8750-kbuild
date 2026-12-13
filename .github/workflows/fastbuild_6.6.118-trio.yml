@@ -684,23 +684,23 @@ jobs:
       - name: 构建 BBRv3 外置模块（bbr3.ko）
         run: |
           cd kernel_workspace
+          # 把 out 里的生成头文件/配置回填到源码树，让外部模块的探针与 kbuild 都能用
+          cp -a common/out/include/generated common/include/ 2>/dev/null || true
+          cp -a common/out/arch/arm64/include/generated common/arch/arm64/include/ 2>/dev/null || true
+          cp -a common/out/.config common/.config 2>/dev/null || true
+          [ -f common/out/Module.symvers ] && cp common/out/Module.symvers common/ || true
           git clone --depth=1 https://github.com/hrimfaxi/tcp_bbr_modules.git bbr3mod || true
           cd bbr3mod
-          KDIR=$(realpath ../common)
-          OUT=$(realpath ../common/out)
-          echo "KDIR=$KDIR OUT=$OUT"
-          export KBUILD_OUTPUT="$OUT"
-          python3 gen_kconfig.py "$KDIR" kernel_config.h clang kapi_checklist -j"$(nproc)" -a arm64 -x aarch64-linux-gnu- >/tmp/bbr3_probe.log 2>&1 || true
-          make -C "$KDIR" O="$OUT" M="$PWD" ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- modules >/tmp/bbr3_build.log 2>&1 || true
+          make KDIR="$(realpath ../common)" ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" > /tmp/bbr3_build.log 2>&1 || true
           if [ -f tcp_bbr3.ko ]; then
             cp tcp_bbr3.ko ../tcp_bbr3.ko
             echo "BBR3_KO_OK"
             ls -l ../tcp_bbr3.ko
           else
             echo "BBR3_KO_MISSING"
-            tail -n 40 /tmp/bbr3_probe.log || true
-            tail -n 60 /tmp/bbr3_build.log || true
           fi
+          cp /tmp/bbr3_build.log ../BBR3_BUILD.log 2>/dev/null || true
+          [ -f kernel_config.h ] && cp kernel_config.h ../BBR3_KCONFIG.h || true
 
       - name: 克隆 AnyKernel3 并打包
         id: create_zip
@@ -712,6 +712,8 @@ jobs:
           cp ../common/out/arch/arm64/boot/Image ./Image
           mkdir -p ./modules
           if [ -f ../tcp_bbr3.ko ]; then cp ../tcp_bbr3.ko ./modules/; fi
+          cp ../BBR3_BUILD.log ./BBR3_BUILD.log 2>/dev/null || true
+          cp ../BBR3_KCONFIG.h ./BBR3_KCONFIG.h 2>/dev/null || true
           if [[ ! -f ./Image ]]; then
             echo "未找到内核镜像文件，构建可能出错"
             exit 1
