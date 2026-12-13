@@ -571,13 +571,11 @@ jobs:
             echo "BBRv3 未应用（回移冲突），继续使用 BBR v1"
             [ -s /tmp/bbr3.dry ] && tail -n 20 /tmp/bbr3.dry || true
           fi
-          echo "=== 默认 qdisc 改为 fq_codel ==="
-          if grep -q '^CONFIG_DEFAULT_NET_SCH=' arch/arm64/configs/gki_defconfig; then
-            sed -i 's|^CONFIG_DEFAULT_NET_SCH=.*|CONFIG_DEFAULT_NET_SCH="fq_codel"|' arch/arm64/configs/gki_defconfig
-          else
-            echo 'CONFIG_DEFAULT_NET_SCH="fq_codel"' >> arch/arm64/configs/gki_defconfig
-          fi
-          grep -n 'DEFAULT_NET_SCH' arch/arm64/configs/gki_defconfig
+          echo "=== 默认 qdisc 改为 fq_codel（改 choice，不改派生字符串） ==="
+          echo "CONFIG_DEFAULT_FQ=y" >> arch/arm64/configs/gki_defconfig
+          echo "CONFIG_DEFAULT_FQ_CODEL=y" >> arch/arm64/configs/gki_defconfig
+          echo "CONFIG_DEFAULT_PFIFO_FAST=n" >> arch/arm64/configs/gki_defconfig
+          grep -n 'CONFIG_DEFAULT_' arch/arm64/configs/gki_defconfig | tail -n 10
 
       - name: 构建内核
         run: |
