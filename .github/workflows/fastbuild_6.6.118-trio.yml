@@ -572,6 +572,7 @@ jobs:
             [ -s /tmp/bbr3.dry ] && tail -n 20 /tmp/bbr3.dry || true
           fi
           echo "=== 默认 qdisc 改为 fq_codel（改 choice，不改派生字符串） ==="
+          echo "CONFIG_NET_SCH_DEFAULT=y" >> arch/arm64/configs/gki_defconfig
           echo "CONFIG_DEFAULT_FQ=y" >> arch/arm64/configs/gki_defconfig
           echo "CONFIG_DEFAULT_FQ_CODEL=y" >> arch/arm64/configs/gki_defconfig
           echo "CONFIG_DEFAULT_PFIFO_FAST=n" >> arch/arm64/configs/gki_defconfig
