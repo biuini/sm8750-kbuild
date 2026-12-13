@@ -10,16 +10,14 @@
 | 分支 | `oneplus/sm8750_b_16.0.0_oneplus_13_6.6.118` |
 | 基线 | Linux 6.6.118 / Android GKI `android15-8` / 4K 页 |
 | 许可证 | GPL-2.0-only（Linux 内核） |
-| 说明 | 由 cctv18 维护的 OPPO/OnePlus/realme SM8750 OKI 源码 |
 
 ## 2. 构建流程
 
 | 项 | 值 |
 | --- | --- |
 | 工作流仓库 | https://github.com/biuini/sm8750-kbuild（cctv18 工作流的 fork） |
-| 使用工作流 | `.github/workflows/fastbuild_6.6.118-trio.yml`（本仓库新增） |
+| 使用工作流 | `.github/workflows/fastbuild_6.6.118-trio.yml` |
 | 工具链 | AOSP clang r510928（Android 11368308，+pgo/+bolt/+lto/+mlgo） |
-| 构建 | GitHub Actions `ubuntu-24.04`，`make LLVM=1 ARCH=arm64 ... Image` |
 
 ## 3. Root / 隐藏
 
@@ -36,9 +34,8 @@
 | Baseband Guard（BBG） | https://github.com/cctv18/Baseband-guard | 基带保护 |
 | IPset / 网络增强 | cctv18 工作流 `better_net` | 内核配置 |
 | lz4 1.10.0 + zstd 1.5.7 | cctv18 `zram_patch/` | 压缩库 |
-| Droidspace 支持 | cctv18 `droidspaces_patch/`（`fix_sysvipc_kabi_6_7_8`、`ntsync_*`） | 命名空间/SYSVIPC/NTSYNC；会动 KABI，属实验性 |
-| BBR 拥塞控制（v1） | Linux 上游 | 未被设为默认（默认仍 cubic） |
-| BBRv3（尝试） | https://github.com/sirlucjan/kernel-patches `6.10/bbr3-patches` | **本构建未应用**：6.10 补丁无法回移到 6.6，构建日志中 `BBR3_SKIPPED` |
+| Droidspace 支持 | cctv18 `droidspaces_patch/`（`fix_sysvipc_kabi_6_7_8`、`ntsync_*`） | 命名空间/SYSVIPC/NTSYNC；动 KABI，实验性 |
+| BBR（v1） | Linux 上游 | 未设默认（cubic） |
 
 ## 5. AnyKernel3
 
@@ -50,14 +47,12 @@
 ## 6. 本构建的本地修改（相对上游工作流）
 
 1. 新增工作流 `fastbuild_6.6.118-trio.yml`（复制自 `fastbuild_6.6.118.yml`）；
-2. 默认开启 `droidspaces_enable=standard`、`bbr_enable=true`；
-3. 追加 `CONFIG_NET_SCH_DEFAULT=y` + `CONFIG_DEFAULT_FQ_CODEL=y`，把默认 qdisc 设为 **fq_codel**；
-4. 尝试回移 BBRv3（6.10 → 6.6），**失败已回退**，内核保持 BBR v1；
-5. 打包时删除 `kpn.zip` / `zram.zip`，不自动安装额外模块；
-6. 在 zip 内加入本文件与 `README.md`；
-7. 本包未修改内核版本串（保持 `6.6.118-android15-8-g29d86c5fc9dd-abogki428889875-4k`），以保证 vendor 模块 vermagic 匹配。
+2. 默认 `droidspaces_enable=standard`、`bbr_enable=true`；
+3. 追加 `CONFIG_NET_SCH_DEFAULT=y` + `CONFIG_DEFAULT_FQ_CODEL=y`，默认 qdisc = **fq_codel**；
+4. 打包时删除 `kpn.zip` / `zram.zip`，不自动安装额外模块；
+5. 未修改内核版本串（保持 `6.6.118-android15-8-g29d86c5fc9dd-abogki428889875-4k`），保证 vendor 模块 vermagic 匹配。
 
 ## 7. 免责
 
-本项目为个人派生构建，与 OPPO/OnePlus/realme、BakaSU、cctv18 均无隶属关系。
-所有上游代码版权归其各自作者所有，按各自许可证分发。刷机风险自负。
+个人派生构建，与 OPPO/OnePlus/realme、BakaSU、cctv18 均无隶属关系。
+上游代码版权归各自作者，按其许可证分发。刷机风险自负。
